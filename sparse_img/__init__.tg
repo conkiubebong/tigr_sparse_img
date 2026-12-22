@@ -1,1 +1,271 @@
-# sparse_img: public re-exports for tigr_sparse_img
+"""Android sparse image (simg) format over integer byte lists.
+
+Layout (all little endian), from AOSP libsparse `sparse_format.h`:
+file header, 28 bytes: magic 0xED26FF3A, major u16, minor u16, file_hdr_sz u16,
+chunk_hdr_sz u16, blk_sz u32, total_blks u32, total_chunks u32, image_checksum u32.
+chunk header, 12 bytes: chunk_type u16, reserved u16, chunk_sz u32 (blocks),
+total_sz u32 (bytes, header included).
+"""
+
+SPARSE_MAGIC: int = 0xED26FF3A
+SPARSE_FILE_HDR_SIZE: int = 28
+SPARSE_CHUNK_HDR_SIZE: int = 12
+CHUNK_RAW: int = 0xCAC1
+CHUNK_FILL: int = 0xCAC2
+CHUNK_DONT_CARE: int = 0xCAC3
+CHUNK_CRC32: int = 0xCAC4
+
+
+class SparseHeader:
+    """The parsed file header of a sparse image."""
+    major: int
+    minor: int
+    file_hdr_sz: int
+    chunk_hdr_sz: int
+    blk_sz: int
+    total_blks: int
+    total_chunks: int
+    image_checksum: int
+
+    def __init__(self) -> None:
+        self.major = 1
+        self.minor = 0
+        self.file_hdr_sz = SPARSE_FILE_HDR_SIZE
+        self.chunk_hdr_sz = SPARSE_CHUNK_HDR_SIZE
+        self.blk_sz = 4096
+        self.total_blks = 0
+        self.total_chunks = 0
+        self.image_checksum = 0
+
+
+class SparseChunk:
+    """One parsed chunk header. `data_offset` is where its payload starts."""
+    kind: int
+    blocks: int
+    total_sz: int
+    data_offset: int
+
+    def __init__(self) -> None:
+        self.kind = 0
+        self.blocks = 0
+        self.total_sz = 0
+        self.data_offset = 0
+
+
+def u16le(data: list[int], offset: int) -> int:
+    """Little-endian u16 at `offset`."""
+    return (data[offset] & 255) | ((data[offset + 1] & 255) << 8)
+
+
+def u32le(data: list[int], offset: int) -> int:
+    """Little-endian u32 at `offset`."""
+    return (data[offset] & 255) | ((data[offset + 1] & 255) << 8) | ((data[offset + 2] & 255) << 16) | ((data[offset + 3] & 255) << 24)
+
+
+def put_u16le(out: list[int], value: int) -> None:
+    """Append `value` as a little-endian u16."""
+    out.append(value & 255)
+    out.append((value >> 8) & 255)
+
+
+def put_u32le(out: list[int], value: int) -> None:
+    """Append `value` as a little-endian u32."""
+    out.append(value & 255)
+    out.append((value >> 8) & 255)
+    out.append((value >> 16) & 255)
+    out.append((value >> 24) & 255)
+
+
+def sparse_is_sparse(head: list[int]) -> bool:
+    """True when `head` (at least 4 bytes) starts with the sparse magic."""
+    return len(head) >= 4 and u32le(head, 0) == SPARSE_MAGIC
+
+
+def sparse_parse_header(data: list[int]) -> SparseHeader:
+    """Parse and validate the file header; raises ValueError when it is not
+    a supported sparse image header (major version 1, sane sizes)."""
+    if len(data) < SPARSE_FILE_HDR_SIZE:
+        raise ValueError("sparse: file header is truncated")
+    if u32le(data, 0) != SPARSE_MAGIC:
+        raise ValueError("sparse: bad magic")
+    h: SparseHeader = SparseHeader()
+    h.major = u16le(data, 4)
+    h.minor = u16le(data, 6)
+    h.file_hdr_sz = u16le(data, 8)
+    h.chunk_hdr_sz = u16le(data, 10)
+    h.blk_sz = u32le(data, 12)
+    h.total_blks = u32le(data, 16)
+    h.total_chunks = u32le(data, 20)
+    h.image_checksum = u32le(data, 24)
+    if h.major != 1:
+        raise ValueError("sparse: unsupported major version " + str(h.major))
+    if h.file_hdr_sz < SPARSE_FILE_HDR_SIZE:
+        raise ValueError("sparse: file header size is too small")
+    if h.chunk_hdr_sz < SPARSE_CHUNK_HDR_SIZE:
+        raise ValueError("sparse: chunk header size is too small")
+    if h.blk_sz == 0 or h.blk_sz % 4 != 0:
+        raise ValueError("sparse: block size must be a non-zero multiple of 4")
+    return h
+
+
+def sparse_parse_chunk(data: list[int], offset: int, h: SparseHeader) -> SparseChunk:
+    """Parse the chunk header at `offset` (relative to `data`) and check that
+    its size matches its type; raises ValueError otherwise."""
+    if offset + h.chunk_hdr_sz > len(data):
+        raise ValueError("sparse: chunk header is truncated")
+    c: SparseChunk = SparseChunk()
+    c.kind = u16le(data, offset)
+    c.blocks = u32le(data, offset + 4)
+    c.total_sz = u32le(data, offset + 8)
+    c.data_offset = offset + h.chunk_hdr_sz
+    payload: int = c.total_sz - h.chunk_hdr_sz
+    if payload < 0:
+        raise ValueError("sparse: chunk total size is smaller than its header")
+    if c.kind == CHUNK_RAW:
+        if payload != c.blocks * h.blk_sz:
+            raise ValueError("sparse: raw chunk size does not match its block count")
+    elif c.kind == CHUNK_FILL:
+        if payload != 4:
+            raise ValueError("sparse: fill chunk must carry 4 bytes")
+    elif c.kind == CHUNK_DONT_CARE:
+        if payload != 0:
+            raise ValueError("sparse: don't-care chunk must have no payload")
+    elif c.kind == CHUNK_CRC32:
+        if payload != 4:
+            raise ValueError("sparse: crc32 chunk must carry 4 bytes")
+        if c.blocks != 0:
+            raise ValueError("sparse: crc32 chunk must cover 0 blocks")
+    else:
+        raise ValueError("sparse: unknown chunk type " + str(c.kind))
+    return c
+
+
+def sparse_to_raw(image: list[int]) -> list[int]:
+    """Expand a whole sparse image to the raw image. DONT_CARE blocks become
+    zeros. CRC32 chunks are skipped, not verified. Raises ValueError for any
+    malformed input, including a block or chunk count that disagrees with the
+    header."""
+    h: SparseHeader = sparse_parse_header(image)
+    out: list[int] = []
+    pos: int = h.file_hdr_sz
+    blocks: int = 0
+    i: int = 0
+    while i < h.total_chunks:
+        c: SparseChunk = sparse_parse_chunk(image, pos, h)
+        if pos + c.total_sz > len(image):
+            raise ValueError("sparse: chunk payload is truncated")
+        if c.kind == CHUNK_RAW:
+            n: int = c.blocks * h.blk_sz
+            j: int = 0
+            while j < n:
+                out.append(image[c.data_offset + j] & 255)
+                j += 1
+        elif c.kind == CHUNK_FILL:
+            n2: int = c.blocks * h.blk_sz
+            j2: int = 0
+            while j2 < n2:
+                out.append(image[c.data_offset + (j2 & 3)] & 255)
+                j2 += 1
+        elif c.kind == CHUNK_DONT_CARE:
+            n3: int = c.blocks * h.blk_sz
+            j3: int = 0
+            while j3 < n3:
+                out.append(0)
+                j3 += 1
+        blocks += c.blocks
+        pos += c.total_sz
+        i += 1
+    if blocks != h.total_blks:
+        raise ValueError("sparse: chunks cover " + str(blocks) + " blocks, header says " + str(h.total_blks))
+    return out
+
+
+def sparse_header_bytes(blk_sz: int, total_blks: int, total_chunks: int) -> list[int]:
+    """The 28-byte file header (major 1, minor 0, checksum 0)."""
+    out: list[int] = []
+    put_u32le(out, SPARSE_MAGIC)
+    put_u16le(out, 1)
+    put_u16le(out, 0)
+    put_u16le(out, SPARSE_FILE_HDR_SIZE)
+    put_u16le(out, SPARSE_CHUNK_HDR_SIZE)
+    put_u32le(out, blk_sz)
+    put_u32le(out, total_blks)
+    put_u32le(out, total_chunks)
+    put_u32le(out, 0)
+    return out
+
+
+def sparse_chunk_header_bytes(kind: int, blocks: int, total_sz: int) -> list[int]:
+    """The 12-byte chunk header."""
+    out: list[int] = []
+    put_u16le(out, kind)
+    put_u16le(out, 0)
+    put_u32le(out, blocks)
+    put_u32le(out, total_sz)
+    return out
+
+
+def block_class(data: list[int], start: int, blk_sz: int) -> int:
+    """Classify the block at `start`: 0 = all zero bytes, 1 = one repeated
+    non-zero 32-bit word (fill), 2 = anything else (raw)."""
+    w0: int = data[start] & 255
+    w1: int = data[start + 1] & 255
+    w2: int = data[start + 2] & 255
+    w3: int = data[start + 3] & 255
+    i: int = 4
+    while i < blk_sz:
+        if (data[start + i] & 255) != (data[start + (i & 3)] & 255):
+            return 2
+        i += 1
+    if w0 == 0 and w1 == 0 and w2 == 0 and w3 == 0:
+        return 0
+    return 1
+
+
+def sparse_from_raw(raw: list[int], blk_sz: int = 4096) -> list[int]:
+    """Encode a raw image as a sparse image the way img2simg does: runs of
+    all-zero blocks become DONT_CARE, runs of one repeated non-zero word
+    become FILL, everything else RAW. `len(raw)` must be a multiple of
+    `blk_sz` (a non-zero multiple of 4); raises ValueError otherwise."""
+    if blk_sz <= 0 or blk_sz % 4 != 0:
+        raise ValueError("sparse: block size must be a non-zero multiple of 4")
+    if len(raw) % blk_sz != 0:
+        raise ValueError("sparse: raw size is not a multiple of the block size")
+    total: int = len(raw) // blk_sz
+    body: list[int] = []
+    chunks: int = 0
+    b: int = 0
+    while b < total:
+        start: int = b * blk_sz
+        cls: int = block_class(raw, start, blk_sz)
+        e: int = b + 1
+        if cls == 2:
+            while e < total and block_class(raw, e * blk_sz, blk_sz) == 2:
+                e += 1
+        elif cls == 0:
+            while e < total and block_class(raw, e * blk_sz, blk_sz) == 0:
+                e += 1
+        else:
+            while e < total and block_class(raw, e * blk_sz, blk_sz) == 1 and u32le(raw, e * blk_sz) == u32le(raw, start):
+                e += 1
+        n: int = e - b
+        if cls == 2:
+            body.extend(sparse_chunk_header_bytes(CHUNK_RAW, n, SPARSE_CHUNK_HDR_SIZE + n * blk_sz))
+            j: int = start
+            end: int = e * blk_sz
+            while j < end:
+                body.append(raw[j] & 255)
+                j += 1
+        elif cls == 0:
+            body.extend(sparse_chunk_header_bytes(CHUNK_DONT_CARE, n, SPARSE_CHUNK_HDR_SIZE))
+        else:
+            body.extend(sparse_chunk_header_bytes(CHUNK_FILL, n, SPARSE_CHUNK_HDR_SIZE + 4))
+            body.append(raw[start] & 255)
+            body.append(raw[start + 1] & 255)
+            body.append(raw[start + 2] & 255)
+            body.append(raw[start + 3] & 255)
+        chunks += 1
+        b = e
+    out: list[int] = sparse_header_bytes(blk_sz, total, chunks)
+    out.extend(body)
+    return out

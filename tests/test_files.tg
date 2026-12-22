@@ -1,0 +1,124 @@
+import tigrfs_windows as fs
+from sparse_img import sparse_from_raw, sparse_to_raw
+from sparse_img.files import sparse_file_info, sparse_file_to_raw, raw_file_to_sparse
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+def sample(blk: int) -> list[int]:
+    """Runs of zero, distinct, one-word and zero blocks, then distinct again."""
+    out: list[int] = []
+    i: int = 0
+    while i < blk * 40:
+        out.append(0)
+        i += 1
+    i = 0
+    while i < blk * 25:
+        out.append((i * 13 + 5) & 255)
+        i += 1
+    i = 0
+    while i < blk * 30:
+        out.append(0x5A if i % 4 == 0 else 0x01 if i % 4 == 1 else 0xF0 if i % 4 == 2 else 0x07)
+        i += 1
+    i = 0
+    while i < blk * 10:
+        out.append(0)
+        i += 1
+    i = 0
+    while i < blk * 7:
+        out.append((i * 31 + 9) & 255)
+        i += 1
+    return out
+
+
+def raises_to_raw(src: str, dst: str) -> bool:
+    try:
+        sparse_file_to_raw(src, dst)
+    except ValueError:
+        return True
+    return False
+
+
+t: Test = Test()
+work: str = fs.make_temp_dir("", "sparse-test-")
+raw: str = fs.path_join(work, "raw.img")
+sp: str = fs.path_join(work, "out.simg")
+back: str = fs.path_join(work, "back.img")
+
+blk: int = 64
+data: list[int] = sample(blk)
+fs.write_file(raw, data)
+
+# In-memory and on-disk encoders agree byte for byte, at any piece size.
+expected: list[int] = sparse_from_raw(data, blk)
+chunks: int = raw_file_to_sparse(raw, sp, blk, 256)
+t.ok(fs.read_file(sp) == expected, "file encoder equals memory encoder (piece 256)")
+t.ok(chunks == 5, "five runs make five chunks")
+chunks2: int = raw_file_to_sparse(raw, sp, blk)
+t.ok(fs.read_file(sp) == expected and chunks2 == 5, "file encoder with the default piece")
+chunks3: int = raw_file_to_sparse(raw, sp, blk, 64)
+t.ok(fs.read_file(sp) == expected and chunks3 == 5, "file encoder with one block per piece")
+
+h = sparse_file_info(sp)
+t.ok(h.blk_sz == 64 and h.total_blks == 112 and h.total_chunks == 5, "file info")
+
+# Decoding to disk returns the original, at any piece size.
+n: int = sparse_file_to_raw(sp, back, 100)
+t.ok(n == len(data), "decoded size")
+t.ok(fs.read_file(back) == data, "file decoder round trip (piece 100)")
+n2: int = sparse_file_to_raw(sp, back)
+t.ok(fs.read_file(back) == data and n2 == len(data), "file decoder with default piece")
+t.ok(sparse_to_raw(expected) == data, "memory decoder agrees")
+
+# A sparse image that ends in a hole is extended to its full size.
+tail: list[int] = []
+i: int = 0
+while i < 64 * 3:
+    tail.append((i * 3 + 1) & 255)
+    i += 1
+i = 0
+while i < 64 * 5:
+    tail.append(0)
+    i += 1
+fs.write_file(raw, tail)
+raw_file_to_sparse(raw, sp, 64, 128)
+sparse_file_to_raw(sp, back)
+t.ok(fs.read_file(back) == tail, "trailing hole is restored")
+
+# Errors.
+fs.write_file(sp, expected[0:200])
+t.ok(raises_to_raw(sp, back), "truncated image raises")
+fs.write_file(sp, [1, 2, 3])
+t.ok(raises_to_raw(sp, back), "short file raises")
+fs.write_file(raw, [1, 2, 3, 4, 5])
+bad: bool = False
+try:
+    raw_file_to_sparse(raw, sp, 4096)
+except ValueError:
+    bad = True
+t.ok(bad, "raw size not a multiple of the block size raises")
+
+# Empty raw file.
+fs.write_file(raw, [])
+raw_file_to_sparse(raw, sp, 4096)
+sparse_file_to_raw(sp, back)
+t.ok(fs.file_size(back) == 0, "empty image")
+
+fs.remove_all(work)
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

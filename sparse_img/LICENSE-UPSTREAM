@@ -1,0 +1,6 @@
+Format definition: Android Open Source Project, system/core/libsparse/sparse_format.h
+Copyright (C) 2010 The Android Open Source Project
+Licensed under the Apache License, Version 2.0 (the license text is in LICENSE-APACHE).
+
+This module contains no AOSP source code. It is written from the file and chunk
+layout described by that header and checked against hand-built vectors.

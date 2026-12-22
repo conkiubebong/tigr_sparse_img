@@ -1,10 +1,19 @@
 {
   "name": "tigr_sparse_img",
   "description": "Android sparse image (simg) reader, writer and converter to and from raw images, in pure Tigr.",
-  "summary": "",
-  "domain": "",
-  "use_when": "",
-  "keywords": [],
+  "summary": "Parse, validate, expand and encode Android sparse images in memory and on disk, like simg2img and img2simg, with bounded memory and strict malformed-input checks.",
+  "domain": "android-device",
+  "use_when": "Convert Android sparse images (super.img, system.img) to raw and back; for the dynamic-partition table inside a super image use tigr_android_lpd.",
+  "keywords": [
+    "sparse",
+    "simg",
+    "simg2img",
+    "img2simg",
+    "android",
+    "super.img",
+    "image",
+    "rom"
+  ],
   "latest": "",
   "versions": {},
   "imports": [

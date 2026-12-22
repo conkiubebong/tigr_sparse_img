@@ -1,0 +1,142 @@
+from sparse_img import sparse_is_sparse, sparse_parse_header, sparse_parse_chunk, sparse_to_raw, sparse_from_raw
+from sparse_img import sparse_header_bytes, sparse_chunk_header_bytes, block_class
+from sparse_img import CHUNK_RAW, CHUNK_FILL, CHUNK_DONT_CARE, CHUNK_CRC32
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+# Hand-built image, block size 4: RAW 1 block, FILL 2 blocks of AA BB CC DD, DONT_CARE 1 block.
+vector: list[int] = [
+    0x3A, 0xFF, 0x26, 0xED, 1, 0, 0, 0, 0x1C, 0, 0x0C, 0, 4, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+    0xC1, 0xCA, 0, 0, 1, 0, 0, 0, 0x10, 0, 0, 0, 1, 2, 3, 4,
+    0xC2, 0xCA, 0, 0, 2, 0, 0, 0, 0x10, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD,
+    0xC3, 0xCA, 0, 0, 1, 0, 0, 0, 0x0C, 0, 0, 0,
+]
+expected: list[int] = [1, 2, 3, 4, 0xAA, 0xBB, 0xCC, 0xDD, 0xAA, 0xBB, 0xCC, 0xDD, 0, 0, 0, 0]
+
+t.ok(sparse_is_sparse(vector), "magic detected")
+t.ok(not sparse_is_sparse([1, 2, 3, 4]), "non-sparse rejected")
+h = sparse_parse_header(vector)
+t.ok(h.blk_sz == 4 and h.total_blks == 4 and h.total_chunks == 3 and h.major == 1 and h.minor == 0, "header fields")
+t.ok(h.file_hdr_sz == 28 and h.chunk_hdr_sz == 12 and h.image_checksum == 0, "header sizes")
+c = sparse_parse_chunk(vector, 28, h)
+t.ok(c.kind == CHUNK_RAW and c.blocks == 1 and c.total_sz == 16 and c.data_offset == 40, "raw chunk header")
+c2 = sparse_parse_chunk(vector, 44, h)
+t.ok(c2.kind == CHUNK_FILL and c2.blocks == 2, "fill chunk header")
+t.ok(sparse_to_raw(vector) == expected, "to_raw vector")
+
+# Builders match the hand-built bytes.
+t.ok(sparse_header_bytes(4, 4, 3) == vector[0:28], "header bytes")
+t.ok(sparse_chunk_header_bytes(CHUNK_DONT_CARE, 1, 12) == vector[60:72], "chunk header bytes")
+
+# With 4-byte blocks every block is one repeated word, so it is a FILL (as img2simg does).
+enc = sparse_from_raw(expected, 4)
+t.ok(sparse_parse_header(enc).total_chunks == 3, "4-byte blocks: fill, fill(merged x2), dont-care")
+t.ok(sparse_parse_chunk(enc, 28, sparse_parse_header(enc)).kind == CHUNK_FILL, "4-byte block is a fill chunk")
+t.ok(sparse_to_raw(enc) == expected, "round trip small")
+
+# With 8-byte blocks a block of 8 distinct bytes is RAW.
+eight: list[int] = [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0]
+enc8 = sparse_from_raw(eight, 8)
+h8 = sparse_parse_header(enc8)
+t.ok(h8.total_chunks == 2 and h8.total_blks == 2, "8-byte blocks: raw then dont-care")
+t.ok(sparse_parse_chunk(enc8, 28, h8).kind == CHUNK_RAW, "distinct bytes are raw")
+t.ok(enc8[28 + 12 + 8:] == [0xC3, 0xCA, 0, 0, 1, 0, 0, 0, 12, 0, 0, 0], "dont-care chunk follows")
+t.ok(sparse_to_raw(enc8) == eight, "round trip 8-byte blocks")
+
+# Classification.
+zeros: list[int] = [0] * 8
+t.ok(block_class(zeros, 0, 8) == 0, "zero block")
+same: list[int] = [9, 0, 0, 0, 9, 0, 0, 0]
+t.ok(block_class(same, 0, 8) == 1, "fill block")
+mixed: list[int] = [1, 2, 3, 4, 5, 6, 7, 8]
+t.ok(block_class(mixed, 0, 8) == 2, "raw block")
+
+# Larger round trip with runs of every kind.
+big: list[int] = []
+i: int = 0
+while i < 64 * 16:
+    big.append(0)
+    i += 1
+i = 0
+while i < 64 * 8:
+    big.append((i * 7 + 3) & 255)
+    i += 1
+i = 0
+while i < 64 * 4:
+    big.append(0x11 if i % 4 == 0 else 0x22 if i % 4 == 1 else 0x33 if i % 4 == 2 else 0x44)
+    i += 1
+i = 0
+while i < 64 * 4:
+    big.append(0)
+    i += 1
+enc2 = sparse_from_raw(big, 64)
+t.ok(sparse_to_raw(enc2) == big, "round trip runs")
+t.ok(len(enc2) < len(big), "sparse is smaller than raw")
+t.ok(sparse_parse_header(enc2).total_chunks == 4, "four runs make four chunks")
+
+# Empty image.
+empty = sparse_from_raw([], 4096)
+t.ok(len(empty) == 28 and sparse_to_raw(empty) == [], "empty image")
+
+
+def raises(image: list[int]) -> bool:
+    try:
+        sparse_to_raw(image)
+    except ValueError:
+        return True
+    return False
+
+
+bad_magic: list[int] = [0] * 28
+t.ok(raises(bad_magic), "bad magic raises")
+t.ok(raises(vector[0:20]), "truncated header raises")
+t.ok(raises(vector[0:50]), "truncated chunk raises")
+bad_count: list[int] = vector[0:]
+bad_count[16] = 5
+t.ok(raises(bad_count), "block count mismatch raises")
+bad_major: list[int] = vector[0:]
+bad_major[4] = 2
+t.ok(raises(bad_major), "unsupported major raises")
+bad_type: list[int] = vector[0:]
+bad_type[28] = 0x55
+t.ok(raises(bad_type), "unknown chunk type raises")
+bad_raw: list[int] = vector[0:]
+bad_raw[36] = 0x20
+t.ok(raises(bad_raw), "raw chunk size mismatch raises")
+bad_blk: list[int] = vector[0:]
+bad_blk[12] = 3
+t.ok(raises(bad_blk), "block size not multiple of 4 raises")
+
+odd = False
+try:
+    sparse_from_raw([1, 2, 3], 4)
+except ValueError:
+    odd = True
+t.ok(odd, "raw size not multiple of block size raises")
+
+# CRC32 chunk is skipped (0 blocks, 4 byte payload).
+crc_img: list[int] = vector[0:]
+crc_img.extend([0xC4, 0xCA, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 1, 2, 3, 4])
+crc_img[20] = 4
+t.ok(sparse_to_raw(crc_img) == expected, "crc32 chunk skipped")
+
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")
