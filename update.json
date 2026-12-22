@@ -1,0 +1,14 @@
+{
+  "name": "tigr_sparse_img",
+  "description": "Android sparse image (simg) reader, writer and converter to and from raw images, in pure Tigr.",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "sparse_img"
+  ],
+  "verified_targets": []
+}
