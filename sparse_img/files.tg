@@ -1,10 +1,12 @@
 """Convert sparse images to and from raw images on disk, piece by piece.
 
-Nothing larger than `piece` bytes (plus one chunk header) is held in memory,
-so multi-gigabyte images work. Windows build: uses `tigrfs_windows`.
+Data moves through one memory block of `piece` bytes, so multi-gigabyte images
+work and are fast. Windows build: uses `tigr_win32` and `tigrfs_windows`.
 """
 
+import mem
 import tigrfs_windows as fs
+from win32.file import File, open_read, create, FILE_BEGIN
 from sparse_img import SparseHeader, SparseChunk, sparse_parse_header, sparse_parse_chunk
 from sparse_img import sparse_header_bytes, sparse_chunk_header_bytes, block_class, u32le
 from sparse_img import CHUNK_RAW, CHUNK_FILL, CHUNK_DONT_CARE, CHUNK_CRC32
@@ -24,144 +26,163 @@ def _need(data: list[int], n: int, what: str) -> None:
         raise ValueError("sparse: " + what + " is truncated")
 
 
+def _open(path: str) -> File:
+    f: File = open_read(path)
+    if not f.valid:
+        raise ValueError("sparse: cannot open " + path)
+    return f
+
+
+def _create(path: str) -> File:
+    f: File = create(path)
+    if not f.valid:
+        raise ValueError("sparse: cannot create " + path)
+    return f
+
+
+def _exact(f: File, p: int, n: int, what: str) -> None:
+    done: int = 0
+    while done < n:
+        got: int = f.read_block(p + done, n - done)
+        if got <= 0:
+            raise ValueError("sparse: " + what + " is truncated")
+        done += got
+
+
+def _seek(f: File, pos: int) -> None:
+    if not f.seek(pos, FILE_BEGIN):
+        raise ValueError("sparse: cannot seek in " + f.path)
+
+
+def _put(f: File, p: int, n: int) -> None:
+    if n > 0 and not f.write_block(p, n):
+        raise ValueError("sparse: cannot write " + f.path)
+
+
 def sparse_file_to_raw(src: str, dst: str, piece: int = DEFAULT_PIECE) -> int:
     """Write the raw image of sparse image `src` to `dst` (created or
     replaced). Holes (DONT_CARE) read back as zeros. Returns the raw size in
     bytes. Raises ValueError for a malformed image."""
-    if piece < 4:
-        raise ValueError("sparse: piece must be at least 4 bytes")
-    piece = piece - piece % 4
+    if piece < 4096:
+        piece = 4096
+    piece = piece - piece % 4096
     size: int = fs.file_size(src)
     h: SparseHeader = sparse_file_info(src)
-    fs.write_file(dst, [])
+    f: File = _open(src)
+    out: File = _create(dst)
+    try:
+        at: int = _expand(f, out, h, size, piece)
+    except ValueError as err:
+        f.close()
+        out.close()
+        raise err
+    f.close()
+    out.close()
+    fs.truncate(dst, at)
+    return at
+
+
+def _expand(f: File, out: File, h: SparseHeader, size: int, piece: int) -> int:
+    block: int = mem.alloc(piece)
     pos: int = h.file_hdr_sz
-    out: int = 0
+    at: int = 0
     blocks: int = 0
     i: int = 0
     while i < h.total_chunks:
-        head: list[int] = fs.read_range(src, pos, h.chunk_hdr_sz)
-        _need(head, h.chunk_hdr_sz, "chunk header")
+        _seek(f, pos)
+        _exact(f, block, h.chunk_hdr_sz, "chunk header")
+        head: list[int] = []
+        for k in range(h.chunk_hdr_sz):
+            head.append(mem.read_u8(block + k))
         c: SparseChunk = sparse_parse_chunk(head, 0, h)
         if pos + c.total_sz > size:
             raise ValueError("sparse: chunk payload is truncated")
         n: int = c.blocks * h.blk_sz
-        payload: int = pos + h.chunk_hdr_sz
         if c.kind == CHUNK_RAW:
+            _seek(out, at)
             done: int = 0
             while done < n:
-                want: int = n - done
-                if want > piece:
-                    want = piece
-                data: list[int] = fs.read_range(src, payload + done, want)
-                _need(data, want, "raw chunk data")
-                fs.write_range(dst, out + done, data)
+                want: int = n - done if n - done < piece else piece
+                _exact(f, block, want, "raw chunk data")
+                _put(out, block, want)
                 done += want
         elif c.kind == CHUNK_FILL:
-            word: list[int] = fs.read_range(src, payload, 4)
-            _need(word, 4, "fill value")
-            block: list[int] = []
-            k: int = 0
-            first: int = piece
-            if first > n:
-                first = n
-            while k < first:
-                block.append(word[k & 3])
-                k += 1
-            done2: int = 0
-            while done2 < n:
-                want2: int = n - done2
-                if want2 > piece:
-                    want2 = piece
-                if want2 == len(block):
-                    fs.write_range(dst, out + done2, block)
-                else:
-                    fs.write_range(dst, out + done2, block[0:want2])
-                done2 += want2
-        out += n
+            _exact(f, block, 4, "fill value")
+            word: int = mem.read_u32(block)
+            if word != 0:
+                first: int = n if n < piece else piece
+                for j in range(first // 4):
+                    mem.write_u32(block + 4 * j, word)
+                _seek(out, at)
+                done2: int = 0
+                while done2 < n:
+                    want2: int = n - done2 if n - done2 < piece else piece
+                    _put(out, block, want2)
+                    done2 += want2
+        at += n
         blocks += c.blocks
         pos += c.total_sz
         i += 1
     if blocks != h.total_blks:
         raise ValueError("sparse: chunks cover " + str(blocks) + " blocks, header says " + str(h.total_blks))
-    fs.truncate(dst, out)
-    return out
+    mem.free(block)
+    return at
 
 
-class _Encoder:
-    """State of one raw-to-sparse conversion: the output offset, a write
-    buffer, and the run being built."""
-    dst: str
-    blk: int
-    piece: int
-    off: int
-    buf: list[int]
-    chunks: int
-    cls: int
-    word: int
-    count: int
-    raw_hdr: int
-
-    def __init__(self, dst: str, blk: int, piece: int) -> None:
-        self.dst = dst
-        self.blk = blk
-        self.piece = piece
-        self.off = 0
-        self.buf = []
-        self.chunks = 0
-        self.cls = -1
-        self.word = 0
-        self.count = 0
-        self.raw_hdr = 0
-
-    def flush_buf(self) -> None:
-        if len(self.buf) > 0:
-            fs.write_range(self.dst, self.off, self.buf)
-            self.off += len(self.buf)
-            self.buf = []
-
-    def put(self, data: list[int]) -> None:
-        self.buf.extend(data)
-        if len(self.buf) >= self.piece:
-            self.flush_buf()
-
-    def finish_run(self) -> None:
-        """Close the current run: write its chunk header with the final
-        block count over the placeholder."""
-        if self.count == 0:
-            return
-        self.flush_buf()
-        hdr: list[int] = []
-        if self.cls == 0:
-            hdr = sparse_chunk_header_bytes(CHUNK_DONT_CARE, self.count, SPARSE_CHUNK_HDR_SIZE)
-        elif self.cls == 1:
-            hdr = sparse_chunk_header_bytes(CHUNK_FILL, self.count, SPARSE_CHUNK_HDR_SIZE + 4)
-        else:
-            hdr = sparse_chunk_header_bytes(CHUNK_RAW, self.count, SPARSE_CHUNK_HDR_SIZE + self.count * self.blk)
-        fs.write_range(self.dst, self.raw_hdr, hdr)
-        self.chunks += 1
-        self.cls = -1
-        self.count = 0
-
-    def start_run(self, cls: int, word: int, first_block: list[int]) -> None:
-        """Open a run with a placeholder header at the current output offset."""
-        self.cls = cls
-        self.word = word
-        self.count = 1
-        self.raw_hdr = self.off + len(self.buf)
-        self.put(sparse_chunk_header_bytes(CHUNK_RAW, 0, 0))
-        if cls == 1:
-            self.put(first_block[0:4])
-        elif cls == 2:
-            self.put(first_block)
+def sparse_file_layout(path: str) -> list[int]:
+    """How a sparse image is cut: [block size, chunks, raw, fill, don't care, largest raw
+    chunk in blocks]. Pass the first, fifth and last to `raw_file_to_sparse` to write a
+    changed image the same way."""
+    h: SparseHeader = sparse_file_info(path)
+    f: File = _open(path)
+    block: int = mem.alloc(4096)
+    pos: int = h.file_hdr_sz
+    raw: int = 0
+    fill: int = 0
+    holes: int = 0
+    largest: int = 0
+    for i in range(h.total_chunks):
+        _seek(f, pos)
+        _exact(f, block, h.chunk_hdr_sz, "chunk header")
+        head: list[int] = []
+        for k in range(h.chunk_hdr_sz):
+            head.append(mem.read_u8(block + k))
+        c: SparseChunk = sparse_parse_chunk(head, 0, h)
+        if c.kind == CHUNK_RAW:
+            raw += 1
+            if c.blocks > largest:
+                largest = c.blocks
+        elif c.kind == CHUNK_FILL:
+            fill += 1
+        elif c.kind == CHUNK_DONT_CARE:
+            holes += 1
+        pos += c.total_sz
+    mem.free(block)
+    f.close()
+    return [h.blk_sz, h.total_chunks, raw, fill, holes, largest]
 
 
-def raw_file_to_sparse(src: str, dst: str, blk_sz: int = 4096, piece: int = DEFAULT_PIECE) -> int:
-    """Write the sparse image of raw image `src` to `dst` the way img2simg
-    does (zero runs become DONT_CARE, one-word runs FILL, the rest RAW).
-    `blk_sz` must be a non-zero multiple of 4 and divide the file size.
-    Returns the number of chunks."""
-    if blk_sz <= 0 or blk_sz % 4 != 0:
-        raise ValueError("sparse: block size must be a non-zero multiple of 4")
+@extern("C", dll="ntdll.dll")
+def RtlCompareMemoryUlong(source: int, length: int, pattern: u32) -> int:
+    pass
+
+
+def _same_word(p: int, n: int) -> int:
+    """The 32 bit word the `n` bytes at `p` repeat, or -1."""
+    word: int = mem.read_u32(p)
+    if RtlCompareMemoryUlong(p, n, u32(word)) != n:
+        return -1
+    return word
+
+
+def raw_file_to_sparse(src: str, dst: str, blk_sz: int = 4096, piece: int = DEFAULT_PIECE, holes: bool = True, max_raw: int = 0) -> int:
+    """Write the sparse image of raw image `src` to `dst`. Runs of one repeated word become
+    FILL chunks, except that zero runs become DONT_CARE when `holes` is true (the way
+    img2simg does; DONT_CARE leaves the flash as it was). `max_raw` limits the blocks of
+    one RAW chunk (0: no limit). `blk_sz` must be a multiple of 8 and divide the file
+    size. Returns the number of chunks."""
+    if blk_sz <= 0 or blk_sz % 8 != 0:
+        raise ValueError("sparse: block size must be a non-zero multiple of 8")
     size: int = fs.file_size(src)
     if size % blk_sz != 0:
         raise ValueError("sparse: raw size is not a multiple of the block size")
@@ -169,32 +190,82 @@ def raw_file_to_sparse(src: str, dst: str, blk_sz: int = 4096, piece: int = DEFA
     per: int = piece // blk_sz
     if per < 1:
         per = 1
-    fs.write_file(dst, sparse_header_bytes(blk_sz, total, 0))
-    e: _Encoder = _Encoder(dst, blk_sz, piece)
-    e.off = SPARSE_FILE_HDR_SIZE
+    limit: int = max_raw if max_raw > 0 else 268435456 // blk_sz
+    f: File = _open(src)
+    out: File = _create(dst)
+    data: int = mem.alloc(per * blk_sz)
+    small: int = mem.alloc(64)
+    at: int = SPARSE_FILE_HDR_SIZE
+    chunks: int = 0
+    kind: int = 0
+    word: int = 0
+    count: int = 0
+    head_at: int = 0
     b: int = 0
     while b < total:
-        n: int = per
-        if b + n > total:
-            n = total - b
-        data: list[int] = fs.read_range(src, b * blk_sz, n * blk_sz)
-        _need(data, n * blk_sz, "raw image")
+        n: int = per if b + per <= total else total - b
+        _exact(f, data, n * blk_sz, "raw image")
         j: int = 0
         while j < n:
-            start: int = j * blk_sz
-            cls: int = block_class(data, start, blk_sz)
-            word: int = u32le(data, start)
-            same: bool = e.count > 0 and cls == e.cls and (cls != 1 or word == e.word)
-            if same:
-                e.count += 1
-                if cls == 2:
-                    e.put(data[start:start + blk_sz])
-            else:
-                e.finish_run()
-                e.start_run(cls, word, data[start:start + blk_sz])
+            w: int = _same_word(data + j * blk_sz, blk_sz)
+            k: int = CHUNK_RAW
+            if w == 0 and holes:
+                k = CHUNK_DONT_CARE
+            elif w >= 0:
+                k = CHUNK_FILL
+            if count > 0 and k == kind and (k != CHUNK_FILL or w == word) and (k != CHUNK_RAW or count < limit):
+                run: int = 1
+                if k == CHUNK_RAW:
+                    # take the following raw blocks of this piece in one write
+                    while j + run < n and count + run < limit and _same_word(data + (j + run) * blk_sz, blk_sz) < 0:
+                        run += 1
+                    _seek(out, at)
+                    _put(out, data + j * blk_sz, run * blk_sz)
+                    at += run * blk_sz
+                count += run
+                j += run
+                continue
+            if count > 0:
+                _chunk_head(out, small, head_at, kind, count, blk_sz)
+                chunks += 1
+            kind = k
+            word = w
+            count = 1
+            head_at = at
+            at += SPARSE_CHUNK_HDR_SIZE
+            if k == CHUNK_FILL:
+                mem.write_u32(small, w)
+                _seek(out, at)
+                _put(out, small, 4)
+                at += 4
+            elif k == CHUNK_RAW:
+                _seek(out, at)
+                _put(out, data + j * blk_sz, blk_sz)
+                at += blk_sz
             j += 1
         b += n
-    e.finish_run()
-    e.flush_buf()
-    fs.write_range(dst, 0, sparse_header_bytes(blk_sz, total, e.chunks))
-    return e.chunks
+    if count > 0:
+        _chunk_head(out, small, head_at, kind, count, blk_sz)
+        chunks += 1
+    header: list[int] = sparse_header_bytes(blk_sz, total, chunks)
+    _seek(out, 0)
+    if not out.write(header):
+        raise ValueError("sparse: cannot write " + dst)
+    mem.free(data)
+    mem.free(small)
+    f.close()
+    out.close()
+    return chunks
+
+
+def _chunk_head(out: File, scratch: int, pos: int, kind: int, count: int, blk_sz: int) -> None:
+    total: int = SPARSE_CHUNK_HDR_SIZE
+    if kind == CHUNK_FILL:
+        total += 4
+    elif kind == CHUNK_RAW:
+        total += count * blk_sz
+    head: list[int] = sparse_chunk_header_bytes(kind, count, total)
+    for i in range(len(head)):
+        mem.write_u8(scratch + 16 + i, head[i])
+    _seek(out, pos)
+    _put(out, scratch + 16, len(head))
